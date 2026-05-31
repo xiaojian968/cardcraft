@@ -13,6 +13,11 @@ const state = {
   base64Output: '',
   urlMode: 'encode',
   urlOutput: '',
+  speechLang: 'auto',
+  speechModel: 'Xenova/whisper-base',
+  speechStatus: '',
+  speechBusy: false,
+  speechOutput: '',
 }
 
 // ── Templates ──────────────────────────────────────
@@ -108,6 +113,124 @@ function handleURL(input, mode) {
   }
 }
 
+// ── Video / Audio Speech-to-Text ───────────────────
+// Runs entirely in the browser using transformers.js (Whisper).
+// The video never leaves the user's device. The library and model
+// are lazy-loaded from a CDN only when transcription starts.
+let transcriberPromise = null
+
+function setSpeechStatus(msg) {
+  state.speechStatus = msg
+  const el = document.getElementById('speech-status')
+  if (el) el.textContent = msg
+}
+
+async function loadTranscriber(model, onProgress) {
+  // Cache the pipeline per model so the weights are only downloaded once.
+  if (!transcriberPromise || transcriberPromise._model !== model) {
+    transcriberPromise = (async () => {
+      const { pipeline, env } = await import(
+        'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.2'
+      )
+      // Pull model weights straight from the Hugging Face CDN.
+      env.allowLocalModels = false
+      return pipeline('automatic-speech-recognition', model, {
+        progress_callback: onProgress,
+      })
+    })()
+    transcriberPromise._model = model
+  }
+  return transcriberPromise
+}
+
+// Decode any audio/video file to a mono Float32Array at 16 kHz,
+// which is the sample rate Whisper expects.
+async function decodeToMono16k(arrayBuffer) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext
+  const ctx = new AudioCtx()
+  let decoded
+  try {
+    decoded = await ctx.decodeAudioData(arrayBuffer)
+  } finally {
+    ctx.close()
+  }
+  const targetRate = 16000
+  if (decoded.sampleRate === targetRate && decoded.numberOfChannels === 1) {
+    return decoded.getChannelData(0)
+  }
+  const offline = new OfflineAudioContext(
+    1,
+    Math.ceil(decoded.duration * targetRate),
+    targetRate,
+  )
+  const source = offline.createBufferSource()
+  source.buffer = decoded
+  source.connect(offline.destination)
+  source.start()
+  const rendered = await offline.startRendering()
+  return rendered.getChannelData(0)
+}
+
+async function transcribeFile(file) {
+  if (state.speechBusy) return
+  state.speechBusy = true
+  state.speechOutput = ''
+  render()
+  try {
+    setSpeechStatus('Reading file…')
+    const buffer = await file.arrayBuffer()
+
+    setSpeechStatus('Decoding audio…')
+    let audio
+    try {
+      audio = await decodeToMono16k(buffer)
+    } catch (e) {
+      throw new Error(
+        "Couldn't decode the audio track. Try an MP4/WebM video or an MP3/WAV audio file.",
+      )
+    }
+
+    setSpeechStatus('Loading model (first run downloads ~150 MB)…')
+    const transcriber = await loadTranscriber(state.speechModel, (p) => {
+      if (p && p.status === 'progress' && p.file) {
+        const pct = p.progress ? ` ${Math.round(p.progress)}%` : ''
+        setSpeechStatus(`Downloading model: ${p.file}${pct}`)
+      }
+    })
+
+    setSpeechStatus('Transcribing… (this can take a while for long clips)')
+    const result = await transcriber(audio, {
+      language: state.speechLang === 'auto' ? null : state.speechLang,
+      task: 'transcribe',
+      return_timestamps: true,
+      chunk_length_s: 30,
+      stride_length_s: 5,
+    })
+
+    state.speechOutput = (result.text || '').trim() || '(No speech detected.)'
+    setSpeechStatus('Done ✓')
+    showToast('Transcription complete! 📝')
+  } catch (err) {
+    console.error(err)
+    state.speechOutput = 'Error: ' + err.message
+    setSpeechStatus('Failed')
+    showToast('Transcription failed.')
+  } finally {
+    state.speechBusy = false
+    render()
+  }
+}
+
+async function copySpeechOutput() {
+  if (!state.speechOutput) return
+  try {
+    await navigator.clipboard.writeText(state.speechOutput)
+    showToast('Copied to clipboard! 📋')
+  } catch (e) {
+    showToast('Copy failed.')
+  }
+}
+
 // ── Render ─────────────────────────────────────────
 function render() {
   const app = document.getElementById('app')
@@ -193,6 +316,7 @@ function render() {
       <button class="tool-tab ${state.activeTool === 'json' ? 'active' : ''}" data-tool="json">JSON Formatter</button>
       <button class="tool-tab ${state.activeTool === 'base64' ? 'active' : ''}" data-tool="base64">Base64</button>
       <button class="tool-tab ${state.activeTool === 'url' ? 'active' : ''}" data-tool="url">URL Encode</button>
+      <button class="tool-tab ${state.activeTool === 'speech' ? 'active' : ''}" data-tool="speech">Video → Text</button>
     </div>
 
     <!-- JSON Tool -->
@@ -222,6 +346,37 @@ function render() {
       <textarea id="url-input" rows="4" class="w-full" placeholder="${state.urlMode === 'encode' ? 'Enter URL or text to encode...' : 'Enter URL-encoded text to decode...'}"></textarea>
       <button id="btn-process-url" class="btn-primary">${state.urlMode === 'encode' ? 'Encode' : 'Decode'}</button>
       <pre id="url-output" class="output-area">${state.urlOutput || 'Result will appear here...'}</pre>
+    </div>
+
+    <!-- Speech-to-Text Tool -->
+    <div id="tool-speech" class="space-y-3 ${state.activeTool === 'speech' ? '' : 'hidden'}">
+      <p class="text-sm" style="color: var(--color-text-dim);">
+        Convert speech in a video or audio file to text. Runs entirely in your
+        browser with Whisper — your file is never uploaded.
+      </p>
+      <div class="flex flex-wrap items-center gap-3">
+        <label class="text-sm font-semibold" style="color: var(--color-text);">Language</label>
+        <select id="speech-lang" class="!w-auto" ${state.speechBusy ? 'disabled' : ''}>
+          <option value="auto" ${state.speechLang === 'auto' ? 'selected' : ''}>Auto-detect</option>
+          <option value="chinese" ${state.speechLang === 'chinese' ? 'selected' : ''}>中文</option>
+          <option value="english" ${state.speechLang === 'english' ? 'selected' : ''}>English</option>
+        </select>
+        <label class="text-sm font-semibold" style="color: var(--color-text);">Model</label>
+        <select id="speech-model" class="!w-auto" ${state.speechBusy ? 'disabled' : ''}>
+          <option value="Xenova/whisper-tiny" ${state.speechModel === 'Xenova/whisper-tiny' ? 'selected' : ''}>Tiny (fast, ~75 MB)</option>
+          <option value="Xenova/whisper-base" ${state.speechModel === 'Xenova/whisper-base' ? 'selected' : ''}>Base (balanced, ~150 MB)</option>
+          <option value="Xenova/whisper-small" ${state.speechModel === 'Xenova/whisper-small' ? 'selected' : ''}>Small (accurate, ~500 MB)</option>
+        </select>
+      </div>
+      <input id="speech-file" type="file" accept="video/*,audio/*" class="w-full" ${state.speechBusy ? 'disabled' : ''} />
+      <div class="flex items-center gap-3">
+        <button id="btn-transcribe" class="btn-primary" ${state.speechBusy ? 'disabled' : ''}>
+          ${state.speechBusy ? 'Working…' : 'Transcribe'}
+        </button>
+        <button id="btn-copy-speech" class="btn-secondary" ${state.speechOutput ? '' : 'disabled'}>📋 Copy</button>
+        <span id="speech-status" class="text-sm" style="color: var(--color-text-dim);">${escapeHTML(state.speechStatus)}</span>
+      </div>
+      <pre id="speech-output" class="output-area" style="white-space: pre-wrap;">${state.speechOutput ? escapeHTML(state.speechOutput) : 'Transcribed text will appear here...'}</pre>
     </div>
   </section>
 
@@ -327,6 +482,24 @@ function bindEvents() {
     state.urlOutput = handleURL(input, state.urlMode)
     document.getElementById('url-output').textContent = state.urlOutput
   })
+
+  // Speech-to-Text
+  document.getElementById('speech-lang')?.addEventListener('change', (e) => {
+    state.speechLang = e.target.value
+  })
+  document.getElementById('speech-model')?.addEventListener('change', (e) => {
+    state.speechModel = e.target.value
+  })
+  document.getElementById('btn-transcribe')?.addEventListener('click', () => {
+    const input = document.getElementById('speech-file')
+    const file = input?.files?.[0]
+    if (!file) {
+      showToast('Please choose a video or audio file first.')
+      return
+    }
+    transcribeFile(file)
+  })
+  document.getElementById('btn-copy-speech')?.addEventListener('click', copySpeechOutput)
 }
 
 function updateCardPreview() {
